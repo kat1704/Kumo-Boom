@@ -958,6 +958,8 @@ const SIM = (() => {
         }
       }
     }
+    // knock-out order, for the final standings
+    for (const p of g.players) if (p && p.st === 2 && !p.out) p.out = (g.outN = (g.outN || 0) + 1);
     // end conditions
     const teams = aliveTeams(g);
     const total = new Set(g.players.filter(Boolean).map(p => p.team)).size;
@@ -1156,7 +1158,7 @@ const SIM = (() => {
     }
     return {
       W, H, ph: g.phase, t: Math.round(g.t * 10) / 10, tl: Math.max(0, Math.ceil(g.timeLeft)), md: g.mode, m,
-      p: g.players.map(p => p ? [Math.round(p.x * 100), Math.round(p.y * 100), p.st, p.dir, effBombs(p), effFire(p), effSpd(p), p.needles, p.kills, Math.max(0, Math.round(p.trapT * 10)), p.moving, p.team, p.inv > 0 ? 1 : 0, p.kick, p.thr, Math.ceil(p.pw * 10), Math.ceil((p.stun || 0) * 10), Math.ceil((p.wet || 0) * 10), Math.round((p.gas || 0) * 100)] : 0),
+      p: g.players.map(p => p ? [Math.round(p.x * 100), Math.round(p.y * 100), p.st, p.dir, effBombs(p), effFire(p), effSpd(p), p.needles, p.kills, Math.max(0, Math.round(p.trapT * 10)), p.moving, p.team, p.inv > 0 ? 1 : 0, p.kick, p.thr, Math.ceil(p.pw * 10), Math.ceil((p.stun || 0) * 10), Math.ceil((p.wet || 0) * 10), Math.round((p.gas || 0) * 100), p.out || 0] : 0),
       zn: g.zone ? [g.zone.x, g.zone.y, g.zone.r, g.zone.tx, g.zone.ty, g.zone.tr].map(v => Math.round(v * 100)).concat([g.zone.ph, g.zone.st, Math.ceil(g.zone.t), ZONE.length]) : 0,
       bio: g.bioSpec || 0,
       rf: (g.rifts || []).map(r => [r.a, r.b]),

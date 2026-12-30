@@ -1,7 +1,7 @@
 // ===== BOOM SIM: pure game logic (no DOM) =====
 const SIM = (() => {
   // map size presets: [width, height, round seconds]
-  const SIZES = { normal: [15, 13, 180], medium: [19, 15, 200], large: [23, 17, 230] };
+  const SIZES = { normal: [15, 13, 180], medium: [19, 15, 200], large: [23, 17, 230], royale: [41, 41, 480] };
   let W = 15, H = 13, ROUND_TIME = 180, SPAWNS, PORTALS, RIVER_Y, RIVER_X, BRIDGES, VBRIDGES, SPIRAL, SUDDEN_STEP;
   const BOMB_TIME = 2.6, FLAME_TIME = 0.5, TRAP_TIME = 4.5, COUNT_TIME = 3, END_TIME = 5;
   const KICK_SPEED = 7, THROW_DIST = 3, KILL_PTS = 1, WIN_PTS = 2;
@@ -9,13 +9,16 @@ const SIM = (() => {
   const BASE_SPEED = 3.3, SPEED_STEP = 0.45, MAX_SPEED_LVL = 6, TRAP_SPEED = 0.7, WET_SLOW = 0.3;
   const idx = (x, y) => y * W + x;
   const isFloor = c => c === '.' || c === 'g' || c === '=';
-  const MAPS = ['classic', 'river', 'storm', 'portal'];
+  const MAPS = ['classic', 'river', 'storm', 'portal', 'royale'];
+  const RANDOM_MAPS = ['classic', 'river', 'storm', 'portal']; // the battle royale is only played when picked on purpose
+  const MAXSEATS = { royale: 16 }, maxSeats = m => MAXSEATS[m] || 8;
   function setDims(size) {
     const d = SIZES[size] || SIZES.normal;
     W = d[0]; H = d[1]; ROUND_TIME = d[2];
     const mx = (W - 1) / 2, my = (H - 1) / 2;
     // seats 0-3: corners; seats 4-7: one more per quarter (clear of the cross river)
     SPAWNS = [[1, 1], [W - 2, H - 2], [W - 2, 1], [1, H - 2], [mx - 2, 1], [mx + 2, H - 2], [1, my + 2], [W - 2, my - 2]];
+    if (size === 'royale') { SPAWNS = []; for (let k = 0; k < 16; k++) { const a = k / 16 * 4, side = a | 0, f = a - side, L = W - 3; const o = 1 + 2 * Math.round(f * L / 2); SPAWNS.push(side === 0 ? [o, 1] : side === 1 ? [W - 2, o] : side === 2 ? [W - 1 - o, H - 2] : [1, H - 1 - o]); } }
     PORTALS = [[3, 3], [W - 4, 3], [3, H - 4], [W - 4, H - 4]];
     RIVER_Y = (H - 1) / 2; RIVER_X = (W - 1) / 2;
     BRIDGES = [3, W - 4]; VBRIDGES = [3, H - 4]; // river map: a cross of water, one bridge on each arm
@@ -114,18 +117,149 @@ const SIM = (() => {
     return false;
   }
 
+
+  // ===== battle royale ("Sinh tồn"): one huge map holding a bit of every other map =====
+  // each quarter is a biome (meadow with bees, storm with the giant cloud, a river with fish, a cyber block with
+  // teleport gates); open roads lead inward from where people start; the rest is crates you can blow through.
+  const ZONE = [[40, 30, 14], [26, 22, 8.5], [20, 17, 4.5], [15, 13, 2], [12, 14, 0]]; // [wait s, shrink s, radius after]
+  const GAS_RATE = [1 / 8, 1 / 6, 1 / 4.5, 1 / 3.2, 1 / 2.4, 1 / 1.6]; // gas meter filled per second outside the zone
+  const inRect = (r, x, y, pad = 0) => !!r && x >= r.x0 - pad && x <= r.x1 + pad && y >= r.y0 - pad && y <= r.y1 + pad;
+  const bioOf = (g, k) => g.bio ? g.bio.find(b => b.k === k) : null;
+  function planRoyale(rand, N) {
+    const mx = (W - 1) / 2, my = (H - 1) / 2, inside = (x, y) => x >= 1 && y >= 1 && x <= W - 2 && y <= H - 2;
+    const pillar = (x, y) => x % 2 === 0 && y % 2 === 0;
+    const quads = [[1, 1, mx - 1, my - 1], [mx + 1, 1, W - 2, my - 1], [1, my + 1, mx - 1, H - 2], [mx + 1, my + 1, W - 2, H - 2]];
+    const kinds = ['meadow', 'storm', 'river', 'cyber'];
+    for (let k = kinds.length - 1; k > 0; k--) { const j = (rand() * (k + 1)) | 0; [kinds[k], kinds[j]] = [kinds[j], kinds[k]]; }
+    const bio = quads.map(([x0, y0, x1, y1], k) => ({ k: kinds[k], x0, y0, x1, y1, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 }));
+    const B = k => bio.find(b => b.k === k);
+    const water = new Set(), bridge = new Set(), heads = new Set(), open = new Set(), giant = new Set(), keep = new Set();
+    // --- the river: comes in from the map edge and winds through its quarter, with 3 bridges
+    const rv = B('river');
+    for (let tries = 0; tries < 60; tries++) {
+      water.clear(); bridge.clear(); heads.clear();
+      const horiz = rand() < 0.5;
+      const fromLow = horiz ? rv.x0 === 1 : rv.y0 === 1;
+      const a0 = horiz ? (fromLow ? 1 : W - 2) : (fromLow ? 1 : H - 2), a1 = horiz ? (fromLow ? rv.x1 - 3 : rv.x0 + 3) : (fromLow ? rv.y1 - 3 : rv.y0 + 3);
+      const step = fromLow ? 1 : -1, mid = Math.round(horiz ? rv.cy : rv.cx), cells = [];
+      let o = mid + Math.round(rand() * 2 - 1), calm = 2;
+      for (let a = a0; fromLow ? a <= a1 : a >= a1; a += step) {
+        cells.push(horiz ? [a, o] : [o, a]); calm--;
+        if (a !== a1 && calm <= 0 && rand() < 0.45) {
+          let d = rand() < 0.5 ? -1 : 1; if (Math.abs(o + d - mid) > 3) d = -d;
+          o += d; cells.push(horiz ? [a, o] : [o, a]); calm = 2 + ((rand() * 2) | 0);
+        }
+      }
+      for (const [x, y] of cells) water.add(y * W + x);
+      const wet = (x, y) => water.has(y * W + x);
+      const spots = [];
+      cells.forEach(([x, y], k) => {
+        if (k < 3 || k > cells.length - 3) return;
+        const across = horiz ? [[x, y - 1], [x, y + 1]] : [[x - 1, y], [x + 1, y]], along = horiz ? [[x - 1, y], [x + 1, y]] : [[x, y - 1], [x, y + 1]];
+        if (!across.every(([cx, cy]) => inside(cx, cy) && !wet(cx, cy) && !pillar(cx, cy))) return;
+        if (!along.every(([cx, cy]) => wet(cx, cy))) return;
+        spots.push({ i: y * W + x, k, heads: across.map(([cx, cy]) => cy * W + cx) });
+      });
+      const L = cells.length, picks = [];
+      for (let part = 0; part < 3; part++) { const c = spots.filter(q => q.k >= L * part / 3 && q.k < L * (part + 1) / 3); if (c.length) picks.push(c[(rand() * c.length) | 0]); }
+      if (picks.length < 3 && tries < 59) continue;
+      for (const q of picks) { bridge.add(q.i); for (const h of q.heads) heads.add(h); }
+      break;
+    }
+    // --- the storm: the giant cloud sleeps in the middle of its quarter
+    const st = B('storm'), gx0 = Math.round(st.cx) - 1, gy0 = Math.round(st.cy) - 1;
+    for (let y = gy0; y < gy0 + 2; y++) for (let x = gx0; x < gx0 + 3; x++) giant.add(y * W + x);
+    for (let y = gy0 - 1; y <= gy0 + 2; y++) for (let x = gx0 - 1; x <= gx0 + 3; x++) if (!giant.has(y * W + x)) open.add(y * W + x);
+    // --- the cyber block: 4 linked teleport gates close together
+    const cy = B('cyber'), pcx = Math.round(cy.cx), pcy = Math.round(cy.cy), od = v => v % 2 ? v : v + 1;
+    const portals = [[od(pcx - 3), od(pcy - 3)], [od(pcx + 3) - 2, od(pcy - 3)], [od(pcx - 3), od(pcy + 3) - 2], [od(pcx + 3) - 2, od(pcy + 3) - 2]];
+    for (const [x, y] of portals) { keep.add(y * W + x); for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) open.add((y + dy) * W + x + dx); }
+    const special = i => water.has(i) || bridge.has(i) || giant.has(i) || keep.has(i);
+    const nearSpecial = (x, y, d) => { for (let yy = y - d; yy <= y + d; yy++) for (let xx = x - d; xx <= x + d; xx++) if (inside(xx, yy) && special(yy * W + xx)) return true; return false; };
+    // --- where people start: spread evenly round the outer ring
+    const ring = [];
+    for (let x = 1; x <= W - 2; x += 2) { ring.push([x, 1, x]); ring.push([x, H - 2, 2 * (W - 2) + (W - 2 - x)]); }
+    for (let y = 3; y <= H - 4; y += 2) { ring.push([W - 2, y, (W - 2) + y]); ring.push([1, y, 3 * (W - 2) + (H - 2 - y)]); }
+    const cand = ring.filter(([x, y]) => !nearSpecial(x, y, 2)).sort((a, b) => a[2] - b[2]);
+    const spawns = [], off = rand() * cand.length / N;
+    for (let k = 0; k < N; k++) { const c = cand[Math.floor(off + k * cand.length / N) % cand.length]; spawns.push([c[0], c[1]]); }
+    for (let k = spawns.length - 1; k > 0; k--) { const j = (rand() * (k + 1)) | 0; [spawns[k], spawns[j]] = [spawns[j], spawns[k]]; }
+    // --- roads: a cross through the middle, plus a trail from every start heading inward
+    const road = (x, y) => { if (inside(x, y) && !pillar(x, y) && !special(y * W + x)) { open.add(y * W + x); return true; } return false; };
+    for (let x = 1; x <= W - 2; x++) road(x, my - 1);
+    for (let y = 1; y <= H - 2; y++) road(mx + 1, y);
+    for (const [sx, sy] of spawns) {
+      let x = sx, y = sy, dx = sx === 1 ? 1 : sx === W - 2 ? -1 : 0, dy = dx ? 0 : (sy === 1 ? 1 : -1);
+      const L1 = 4 + 2 * ((rand() * 4) | 0), L2 = 2 + 2 * ((rand() * 3) | 0);
+      for (let k = 0; k < L1; k++) { x += dx; y += dy; if (!road(x, y)) break; }
+      const tx = dx ? 0 : Math.sign(mx - x), ty = dx ? Math.sign(my - y) : 0;
+      for (let k = 0; k < L2; k++) { x += tx; y += ty; if (!road(x, y)) break; }
+    }
+    // --- a plaza in the middle and a few clearings
+    for (let y = my - 2; y <= my + 2; y++) for (let x = mx - 2; x <= mx + 2; x++) road(x, y);
+    for (let k = 0; k < 7; k++) { const x = 3 + 2 * ((rand() * (W - 6) / 2) | 0), y = 3 + 2 * ((rand() * (H - 6) / 2) | 0); for (let yy = y - 1; yy <= y + 1; yy++) for (let xx = x - 1; xx <= x + 1; xx++) road(xx, yy); }
+    for (const h of heads) open.add(h);
+    return { bio, water, bridge, heads, open, giant, gx0, gy0, portals, spawns };
+  }
+  function zoneTarget(g) {
+    const z = g.zone; if (z.ph >= ZONE.length) return;
+    const nr = ZONE[z.ph][2], maxOff = z.ph === 0 ? 4 : Math.max(0, (z.r - nr) * 0.85);
+    for (let k = 0; k < 30; k++) {
+      const a = Math.random() * 6.283, d = Math.sqrt(Math.random()) * maxOff;
+      let tx = z.x + Math.cos(a) * d, ty = z.y + Math.sin(a) * d;
+      const lo = Math.min(W / 2, nr + 2), hiX = Math.max(W / 2, W - 3 - nr), hiY = Math.max(H / 2, H - 3 - nr);
+      tx = Math.max(lo, Math.min(hiX, tx)); ty = Math.max(lo, Math.min(hiY, ty));
+      if (Math.hypot(tx - z.x, ty - z.y) + nr <= z.r + 0.01 || k === 29) { z.tx = tx; z.ty = ty; z.tr = nr; return; }
+    }
+  }
+  function zoneStep(g, dt) {
+    const z = g.zone; if (!z) return;
+    if (z.st === 0) { z.t -= dt; if (z.t <= 0) { z.st = 1; z.t = ZONE[z.ph][1]; z.fx = z.x; z.fy = z.y; z.fr = z.r; ev(g, 'zone', -1, z.ph); } }
+    else if (z.st === 1) {
+      z.t -= dt; const D = ZONE[z.ph][1], u = Math.min(1, 1 - Math.max(0, z.t) / D);
+      z.x = z.fx + (z.tx - z.fx) * u; z.y = z.fy + (z.ty - z.fy) * u; z.r = z.fr + (z.tr - z.fr) * u;
+      if (z.t <= 0) { z.x = z.tx; z.y = z.ty; z.r = z.tr; z.ph++; if (z.ph < ZONE.length) { z.st = 0; z.t = ZONE[z.ph][0]; zoneTarget(g); ev(g, 'zoneNext', -1, z.ph); } else { z.st = 2; z.t = 0; } }
+    }
+    const rate = GAS_RATE[Math.min(GAS_RATE.length - 1, z.ph)];
+    for (const p of g.players) {
+      if (!p || p.st !== 0) continue;
+      const outside = Math.hypot(p.x - z.x, p.y - z.y) > z.r;
+      if (!outside) { p.gas = Math.max(0, (p.gas || 0) - dt * 0.2); continue; }
+      if (p.inv > 0) continue;
+      p.gas = (p.gas || 0) + dt * rate;
+      if (p.gas >= 1) { p.gas = 0.45; p.st = 1; p.trapT = TRAP_TIME; p.trapBy = -6; ev(g, 'gas', -6, p.seat); }
+    }
+  }
+
   // cfg: {seed, mode:'ffa'|'team', players:[{name, bot}|null x4], wins:[...]}
   function createGame(cfg) {
-    setDims(cfg.size);
+    const mapId = MAPS.includes(cfg.map) ? cfg.map : 'classic', royale = mapId === 'royale';
+    setDims(royale ? 'royale' : cfg.size);
     const rand = rng(cfg.seed || (Date.now() & 0xffffffff));
-    const mapId = MAPS.includes(cfg.map) ? cfg.map : 'classic';
+    const N = Math.max(2, Math.min(maxSeats(mapId), (cfg.players || []).length || 4));
     const map = new Array(W * H).fill('.');
     const hid = new Array(W * H).fill(null);
-    const river = mapId === 'river' ? genRiver(rand) : null;
-    const isPortal = (x, y) => mapId === 'portal' && PORTALS.some(([px, py]) => px === x && py === y);
+    const RY = royale ? planRoyale(rand, N) : null;
+    if (RY) { SPAWNS = RY.spawns.slice(); while (SPAWNS.length < 16) SPAWNS.push(SPAWNS[SPAWNS.length % N]); PORTALS = RY.portals; }
+    const river = mapId === 'river' ? genRiver(rand) : RY;
+    const isPortal = (x, y) => (mapId === 'portal' || royale) && PORTALS.some(([px, py]) => px === x && py === y);
+    const DENS = { meadow: [0.42, 0.86], storm: [0.5, 0.6], river: [0.48, 0.72], cyber: [0.52, 0.52], plain: [0.5, 0.64] };
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
       const i = idx(x, y);
       if (x === 0 || y === 0 || x === W - 1 || y === H - 1) map[i] = '#';
+      else if (RY) {
+        if (RY.giant.has(i)) map[i] = 'C';
+        else if (RY.bridge.has(i)) map[i] = '=';
+        else if (RY.water.has(i)) map[i] = '~';
+        else if (RY.heads.has(i)) map[i] = '.';
+        else if (x % 2 === 0 && y % 2 === 0) map[i] = '#';
+        else if (isPortal(x, y)) map[i] = 'o';
+        else if (nearSpawn(x, y) || RY.open.has(i)) map[i] = '.';
+        else {
+          const b = RY.bio.find(q => inRect(q, x, y)), [crate, grass] = DENS[b ? b.k : 'plain'], r = rand();
+          if (r < crate) { map[i] = 'x'; if (rand() < 0.5) hid[i] = pickItem(rand); } else if (r < grass) map[i] = 'g';
+        }
+      }
       else if (mapId === 'storm' && x >= (W - 1) / 2 - 1 && x <= (W - 1) / 2 + 1 && y >= (H - 1) / 2 - 1 && y <= (H - 1) / 2 - (H % 4 === 1 ? 0 : 0)) map[i] = 'C';
       else if (river && river.bridge.has(i)) map[i] = '=';
       else if (river && river.water.has(i)) map[i] = '~';
@@ -139,7 +273,7 @@ const SIM = (() => {
         if (r < crate) { map[i] = 'x'; if (rand() < 0.5) hid[i] = pickItem(rand); } else if (r < grass) map[i] = 'g';
       }
     }
-    const players = [], N = Math.max(2, Math.min(8, (cfg.players || []).length || 4));
+    const players = [];
     const pad = a => { const o = (a || []).slice(0, N); while (o.length < N) o.push(0); return o; };
     for (let s = 0; s < N; s++) {
       const pc = cfg.players[s];
@@ -148,28 +282,36 @@ const SIM = (() => {
         seat: s, name: pc.name, bot: !!pc.bot,
         team: cfg.mode === 'team' ? (s % 2 === 0 ? 0 : 1) : s,
         x: SPAWNS[s][0], y: SPAWNS[s][1], dir: SPAWNS[s][1] > H / 2 ? 1 : 0,
-        st: 0, trapT: 0, inv: 0, moving: 0, stun: 0, wet: 0,
+        st: 0, trapT: 0, inv: 0, moving: 0, stun: 0, wet: 0, gas: 0,
         maxBombs: pc.trait === 'b' ? 2 : 1, fire: pc.trait === 'f' ? 2 : 1, spd: pc.trait === 's' ? 1 : 0, needles: pc.trait === 'n' ? 2 : 1, /* everyone starts with 1 needle, the needle trait gives a second */ kills: 0, kick: 0, thr: 0, trait: pc.trait || '', pw: 0,
         ghost: new Set(), ai: { wander: null, cool: 0 }, tpCd: 0, trapBy: -1,
         _b: false, _n: false,
       });
     }
-    return {
-      W, H, rand, mode: cfg.mode || 'ffa', map, hid, mapId, flyItems: [],
-      npcs: makeNpcs(cfg, mapId, rand), bees: [], beeId: 0, rifts: [], nextRift: 45, geysers: [], geyT: 3 + rand() * 2,
-      giant: mapId === 'storm' ? { x0: (W - 1) / 2 - 1, y0: (H - 1) / 2 - 1, w: 3, h: 2, st: 0, t: 0, cd: 0, warn: [] } : null,
+    const g = {
+      W, H, rand, mode: cfg.mode || 'ffa', map, hid, mapId, flyItems: [], royale, bio: RY ? RY.bio : null, portals: PORTALS.slice(),
+      npcs: makeNpcs(cfg, mapId, rand, RY), bees: [], beeId: 0, rifts: [], nextRift: 45, geysers: [], geyT: 3 + rand() * 2,
+      giant: mapId === 'storm' ? { x0: (W - 1) / 2 - 1, y0: (H - 1) / 2 - 1, w: 3, h: 2, st: 0, t: 0, cd: 0, warn: [] } : RY ? { x0: RY.gx0, y0: RY.gy0, w: 3, h: 2, st: 0, t: 0, cd: 0, warn: [] } : null,
+      zone: RY ? { x: (W - 1) / 2, y: (H - 1) / 2, r: Math.hypot(W, H) / 2 + 1, ph: 0, st: 0, t: ZONE[0][0], tx: (W - 1) / 2, ty: (H - 1) / 2, tr: ZONE[0][2] } : null,
       items: new Array(W * H).fill(null),
       flames: new Float32Array(W * H), flameOwner: new Int8Array(W * H).fill(-1),
       drops: new Array(W * H).fill(null),
       bombs: [], bombAt: new Array(W * H).fill(null), bombId: 0,
-      players, phase: 'count', t: COUNT_TIME, timeLeft: ROUND_TIME, roundTime: ROUND_TIME, size: SIZES[cfg.size] ? cfg.size : 'normal',
+      players, phase: 'count', t: COUNT_TIME, timeLeft: ROUND_TIME, roundTime: ROUND_TIME, size: royale ? 'royale' : SIZES[cfg.size] ? cfg.size : 'normal',
       events: [], evId: cfg.evId || 0, winner: -1, wins: pad(cfg.wins), score: pad(cfg.score),
-      endHold: 0,
+      endHold: 0, stepN: 0,
     };
+    if (g.zone) zoneTarget(g);
+    return g;
   }
 
   // storm clouds: how many the host asked for (default 1, 2 on the storm map)
-  function makeNpcs(cfg, mapId, rand) {
+  function makeNpcs(cfg, mapId, rand, RY) {
+    if (RY) { // the storm clouds stay over the storm quarter
+      const reg = RY.bio.find(b => b.k === 'storm');
+      let n = typeof cfg.npcN === 'number' && isFinite(cfg.npcN) ? Math.round(cfg.npcN) : 2; n = cfg.npc === false ? 0 : Math.max(2, Math.min(4, n));
+      return [...Array(n).keys()].map(i => { const x = reg.x0 + 1 + rand() * (reg.x1 - reg.x0 - 2), y = reg.y0 + 1 + rand() * (reg.y1 - reg.y0 - 2); return { x, y, tx: x, ty: y, next: 7 + i * 2.5 + rand() * 2, anim: 0, reg }; });
+    }
     if (cfg.npc === false) return [];
     let n = typeof cfg.npcN === 'number' && isFinite(cfg.npcN) ? Math.round(cfg.npcN) : (mapId === 'storm' ? 2 : 1);
     n = Math.max(0, Math.min(10, n));
@@ -301,7 +443,7 @@ const SIM = (() => {
           if (ex >= 0 && passableForBomb(g, b, ox, oy)) {
             g.bombAt[idx(b.x, b.y)] = null; b.x = ox; b.y = oy; b.fx = ox; b.fy = oy; g.bombAt[idx(ox, oy)] = b;
             for (const q of g.players) if (q && q.st !== 2 && Math.abs(q.x - ox) < 0.95 && Math.abs(q.y - oy) < 0.95) q.ghost.add(b.id);
-            ev(g, 'btele', -1, gi * 1000 + ex);
+            ev(g, 'btele', -1, gi * 10000 + ex);
             continue;
           }
           b.fx = b.x; b.fy = b.y; b.vx = 0; b.vy = 0; break;
@@ -332,19 +474,20 @@ const SIM = (() => {
   const isGate = c => c === 'o' || c === 'r';
   function gateExits(g, i) {
     if (g.map[i] === 'r') { const r = g.rifts.find(r => r.a === i || r.b === i); if (!r) return []; const e = r.a === i ? r.b : r.a; return g.map[e] === 'r' ? [e] : []; }
-    if (g.map[i] === 'o') return PORTALS.map(([x, y]) => idx(x, y)).filter(j => j !== i && g.map[j] === 'o');
+    if (g.map[i] === 'o') return (g.portals || PORTALS).map(([x, y]) => idx(x, y)).filter(j => j !== i && g.map[j] === 'o');
     return [];
   }
   // rifts tear open as the round goes on: a new linked pair every ~20s, up to 6 pairs
   function riftStep(g) {
     const el = g.roundTime - g.timeLeft;
-    if (el < g.nextRift || g.rifts.length >= 6) return;
+    const cyb = g.royale ? bioOf(g, 'cyber') : null;
+    if (el < g.nextRift || g.rifts.length >= (cyb ? 3 : 6)) return;
     g.nextRift = el + 3; // if there's no good spot yet, look again shortly
     const gates = []; for (let i = 0; i < W * H; i++) if (isGate(g.map[i])) gates.push(i);
     const ok = i => {
       const c = g.map[i]; if (!(c === '.' || c === 'g') || g.bombAt[i] || g.items[i] || g.flames[i] > 0) return false;
       const x = i % W, y = (i / W) | 0;
-      if (nearSpawn(x, y)) return false;
+      if (cyb ? !inRect(cyb, x, y) : nearSpawn(x, y)) return false;
       if (gates.some(j => Math.abs(j % W - x) + Math.abs(((j / W) | 0) - y) < 3)) return false;
       if (g.players.some(p => p && p.st !== 2 && Math.abs(p.x - x) < 1 && Math.abs(p.y - y) < 1)) return false;
       return openRoom(g, i, 6) >= 6; // never open a rift into a pocket you can't walk out of
@@ -352,12 +495,12 @@ const SIM = (() => {
     const cand = []; for (let i = 0; i < W * H; i++) if (ok(i)) cand.push(i);
     if (cand.length < 2) return;
     const a = cand[(Math.random() * cand.length) | 0];
-    const far = cand.filter(i => Math.abs(i % W - a % W) + Math.abs(((i / W) | 0) - ((a / W) | 0)) >= Math.max(6, (W + H) / 3));
+    const far = cand.filter(i => Math.abs(i % W - a % W) + Math.abs(((i / W) | 0) - ((a / W) | 0)) >= (cyb ? 6 : Math.max(6, (W + H) / 3)));
     if (!far.length) return;
     const b = far[(Math.random() * far.length) | 0];
     g.map[a] = 'r'; g.map[b] = 'r'; g.rifts.push({ a, b });
     g.nextRift = el + Math.max(18, 30 - g.rifts.length * 3);
-    ev(g, 'rift', -1, a * 1000 + b);
+    ev(g, 'rift', -1, a * 10000 + b);
   }
 
   function teleport(g, p, from) {
@@ -366,6 +509,7 @@ const SIM = (() => {
     for (let i = 0; i < W * H; i++) {
       const c = g.map[i]; if (!(c === '.' || c === 'g' || c === '=') || g.bombAt[i] || g.flames[i] > 0) continue;
       const x = i % W, y = (i / W) | 0;
+      if (g.royale && !inRect(bioOf(g, 'cyber'), x, y, 1)) continue; // royale: a short hop around the gates
       if (g.players.some(q => q && q !== p && q.st !== 2 && Math.abs(q.x - x) + Math.abs(q.y - y) < 1.5)) continue;
       if (openRoom(g, i, 6) < 6) continue; // no dead-end pockets boxed in by crates and pillars
       cand.push(i); if (D[i] === Infinity) ok.push(i);
@@ -373,7 +517,7 @@ const SIM = (() => {
     const pool = ok.length ? ok : cand; if (!pool.length) return;
     const to = pool[(g.rand() * pool.length) | 0];
     p.x = to % W; p.y = (to / W) | 0; p.ghost.clear(); p.tpCd = 1.2;
-    ev(g, 'tele', p.seat, from * 1000 + to);
+    ev(g, 'tele', p.seat, from * 10000 + to);
   }
 
   // ---- river geysers: now and then the river shoots water at a player (or a few random cells).
@@ -385,8 +529,9 @@ const SIM = (() => {
       const el = g.roundTime - g.timeLeft; // the fish get busier as the round goes on
       g.geyT = Math.max(1.6, 3.6 - el * 0.012) + Math.random() * 1.6;
       const src = []; for (let i = 0; i < W * H; i++) if (g.map[i] === '~') src.push(i);
-      const floor = []; for (let i = 0; i < W * H; i++) if (isFloor(g.map[i])) floor.push(i);
-      const alive = g.players.filter(p => p && p.st === 0);
+      const rvb = g.royale ? bioOf(g, 'river') : null; // royale: the fish only reach the river's quarter
+      const floor = []; for (let i = 0; i < W * H; i++) if (isFloor(g.map[i]) && (!rvb || inRect(rvb, i % W, (i / W) | 0, 2))) floor.push(i);
+      const alive = g.players.filter(p => p && p.st === 0 && (!rvb || inRect(rvb, p.x, p.y, 2)));
       if (src.length && floor.length) {
         const targets = new Set();
         // a volley: one or two players are aimed at, plus a few random cells
@@ -416,13 +561,14 @@ const SIM = (() => {
   // ---- bees of the meadow: 2 bees roam the map in plain sight, now and then dive into a bush and pop out
   // of another one. Anyone who comes within 2 tiles gets chased and stung (2s daze).
   const BEE_COUNT = 2, BEE_WANDER = 1.7, BEE_SPEED = 4.8, BEE_BACK = 4, BEE_RANGE = 2, STUN_TIME = 2;
-  const bushes = g => { const o = []; for (let i = 0; i < W * H; i++) if (g.map[i] === 'g') o.push(i); return o; };
-  function beeTarget(b) { // a new spot to drift to, near where it is
+  const bushes = g => { const o = [], mb = g.royale ? bioOf(g, 'meadow') : null; for (let i = 0; i < W * H; i++) if (g.map[i] === 'g' && (!mb || inRect(mb, i % W, (i / W) | 0))) o.push(i); return o; };
+  function beeTarget(b, g) { // a new spot to drift to, near where it is
+    const mb = g && g.royale ? bioOf(g, 'meadow') : null, X0 = mb ? mb.x0 : 1, X1 = mb ? mb.x1 : W - 2, Y0 = mb ? mb.y0 : 1, Y1 = mb ? mb.y1 : H - 2;
     for (let k = 0; k < 8; k++) {
-      const x = Math.max(1, Math.min(W - 2, b.x + (Math.random() * 6 - 3))), y = Math.max(1, Math.min(H - 2, b.y + (Math.random() * 6 - 3)));
+      const x = Math.max(X0, Math.min(X1, b.x + (Math.random() * 6 - 3))), y = Math.max(Y0, Math.min(Y1, b.y + (Math.random() * 6 - 3)));
       if (Math.hypot(x - b.x, y - b.y) > 1) { b.tx = x; b.ty = y; return; }
     }
-    b.tx = 1 + Math.random() * (W - 3); b.ty = 1 + Math.random() * (H - 3);
+    b.tx = X0 + Math.random() * (X1 - X0); b.ty = Y0 + Math.random() * (Y1 - Y0);
   }
   function beeAppear(g, b) {
     const list = bushes(g).filter(i => !g.players.some(p => p && p.st === 0 && Math.hypot(p.x - i % W, p.y - ((i / W) | 0)) < 3));
@@ -430,10 +576,10 @@ const SIM = (() => {
     if (!pool.length) { b.hide = 2; return; }
     const i = pool[(Math.random() * pool.length) | 0];
     b.x = i % W; b.y = (i / W) | 0; b.z = 0; b.st = 0; b.hide = 0; b.roam = 7 + Math.random() * 6; b.home = null; b.tgt = -1; b.t = 0;
-    beeTarget(b); ev(g, 'bee', -1, i);
+    beeTarget(b, g); ev(g, 'bee', -1, i);
   }
   function beesStep(g, dt) {
-    if (!g.bees.length) for (let k = 0; k < BEE_COUNT; k++) { const b = { id: ++g.beeId, x: 0, y: 0, z: 0, st: 3, hide: 1 + k * 2.5 }; g.bees.push(b); }
+    if (!g.bees.length) for (let k = 0; k < (g.royale ? 3 : BEE_COUNT); k++) { const b = { id: ++g.beeId, x: 0, y: 0, z: 0, st: 3, hide: 1 + k * 2.5 }; g.bees.push(b); }
     for (const b of g.bees) {
       if (b.st === 3) { b.hide -= dt; if (b.hide <= 0) beeAppear(g, b); continue; } // hiding in a bush
       b.t += dt;
@@ -448,11 +594,11 @@ const SIM = (() => {
         b.roam -= dt;
         if (b.roam <= 0) { b.st = 2; b.home = null; continue; }
         const dx = b.tx - b.x, dy = b.ty - b.y, d = Math.hypot(dx, dy);
-        if (d < 0.1) { beeTarget(b); continue; }
+        if (d < 0.1) { beeTarget(b, g); continue; }
         const m = Math.min(d, BEE_WANDER * dt); b.x += dx / d * m; b.y += dy / d * m;
       } else if (b.st === 1) { // chasing
         const p = g.players[b.tgt]; b.chase -= dt;
-        if (!p || p.st !== 0 || p.stun > 0 || b.chase <= 0) { b.st = 0; b.roam = Math.max(b.roam, 2); beeTarget(b); continue; }
+        if (!p || p.st !== 0 || p.stun > 0 || b.chase <= 0) { b.st = 0; b.roam = Math.max(b.roam, 2); beeTarget(b, g); continue; }
         const dx = p.x - b.x, dy = p.y - b.y, d = Math.hypot(dx, dy);
         if (d < 0.4) {
           if (p.inv <= 0) { p.stun = STUN_TIME; p.moving = 0; ev(g, 'sting', -3, p.seat); }
@@ -475,7 +621,8 @@ const SIM = (() => {
 
   function npcStep(g, n, dt) {
     const dx = n.tx - n.x, dy = n.ty - n.y, d = Math.hypot(dx, dy);
-    if (d < 0.1) { n.tx = 1 + g.rand() * (W - 3); n.ty = 1 + g.rand() * (H - 3); }
+    const rg = n.reg;
+    if (d < 0.1) { if (rg) { n.tx = rg.x0 + g.rand() * (rg.x1 - rg.x0); n.ty = rg.y0 + g.rand() * (rg.y1 - rg.y0); } else { n.tx = 1 + g.rand() * (W - 3); n.ty = 1 + g.rand() * (H - 3); } }
     else { const m = Math.min(d, NPC_SPEED * dt); n.x += dx / d * m; n.y += dy / d * m; }
     if (n.anim > 0) n.anim -= dt;
     n.next -= dt;
@@ -485,7 +632,7 @@ const SIM = (() => {
     const count = Math.min(4, 1 + (el > 50 ? 1 : 0) + (el > 100 ? 1 : 0) + (g.sd ? 1 : 0));
     n.next = Math.max(1.8, 8.5 - el * 0.045) + g.rand() * 1.5;
     const free = i => (g.map[i] === '.' || g.map[i] === 'g' || g.map[i] === '=') && !g.bombAt[i] && !g.bombs.some(b => b.air && idx(b.air.tx, b.air.ty) === i);
-    const alive = g.players.filter(p => p && p.st === 0);
+    const alive = g.players.filter(p => p && p.st === 0 && (!rg || inRect(rg, p.x, p.y, 1)));
     for (let k = 0; k < count; k++) {
       let target = -1;
       if (alive.length && g.rand() < 0.55) {
@@ -497,7 +644,7 @@ const SIM = (() => {
         }
         if (c.length) target = c[(g.rand() * c.length) | 0];
       }
-      if (target < 0) { const c = []; for (let i = 0; i < W * H; i++) if (free(i)) c.push(i); if (c.length) target = c[(g.rand() * c.length) | 0]; }
+      if (target < 0) { const c = []; for (let i = 0; i < W * H; i++) if (free(i) && (!rg || inRect(rg, i % W, (i / W) | 0))) c.push(i); if (c.length) target = c[(g.rand() * c.length) | 0]; }
       if (target < 0) break;
       const tx = target % W, ty = (target / W) | 0;
       const hasPower = g.items.includes('p') || g.flyItems.length > 0;
@@ -583,8 +730,9 @@ const SIM = (() => {
   function wakeGiant(g, by) {
     const G = g.giant; if (!G || G.st !== 0 || G.cd > 0) return;
     const free = i => isFloor(g.map[i]) && !g.bombAt[i];
-    const all = []; for (let i = 0; i < W * H; i++) if (free(i)) all.push(i);
-    const alive = g.players.filter(p => p && p.st === 0), pick = new Set();
+    const gcx = G.x0 + 1, gcy = G.y0 + 0.5, near = (x, y) => !g.royale || Math.hypot(x - gcx, y - gcy) <= 9;
+    const all = []; for (let i = 0; i < W * H; i++) if (free(i) && near(i % W, (i / W) | 0)) all.push(i);
+    const alive = g.players.filter(p => p && p.st === 0 && near(p.x, p.y)), pick = new Set();
     for (let k = 0; k < GIANT_BOLTS * 6 && pick.size < GIANT_BOLTS && all.length; k++) {
       let i;
       if (alive.length && g.rand() < 0.5) { // half the bolts land around someone
@@ -663,8 +811,9 @@ const SIM = (() => {
     }
     if (g.phase === 'end') { g.t -= dt; return; }
     if (g.phase !== 'play') return;
-    g.timeLeft -= dt;
-    if (g.timeLeft <= SUDDEN_AT) suddenDeath(g, dt);
+    g.timeLeft -= dt; g.stepN++;
+    if (g.royale) zoneStep(g, dt);
+    else if (g.timeLeft <= SUDDEN_AT) suddenDeath(g, dt);
 
     for (const p of g.players) {
       if (!p || p.st === 2) continue;
@@ -695,8 +844,8 @@ const SIM = (() => {
 
     for (const n of g.npcs) npcStep(g, n, dt);
     giantStep(g, dt);
-    if (g.mapId === 'classic') beesStep(g, dt);
-    if (g.mapId === 'river') geyserStep(g, dt);
+    if (g.mapId === 'classic' || g.royale) beesStep(g, dt);
+    if (g.mapId === 'river' || g.royale) geyserStep(g, dt);
     for (let k = g.flyItems.length - 1; k >= 0; k--) {
       const f = g.flyItems[k]; f.t += dt;
       const u = Math.min(1, f.t / f.dur);
@@ -704,7 +853,7 @@ const SIM = (() => {
       if (u >= 1) { const i = idx(f.tx, f.ty); if (isFloor(g.map[i]) && !g.bombAt[i]) g.items[i] = f.k; g.flyItems.splice(k, 1); }
     }
     // portals and space rifts
-    if (g.mapId === 'portal') {
+    if (g.mapId === 'portal' || g.royale) {
       riftStep(g);
       for (const p of g.players) {
         if (!p || p.st !== 0) continue;
@@ -716,7 +865,7 @@ const SIM = (() => {
         else if (g.map[cell] === 'r') {
           const ex = gateExits(g, cell)[0]; if (ex === undefined || openRoom(g, ex, 3) < 3) continue; // far side blocked: stay put
           p.x = ex % W; p.y = (ex / W) | 0; p.ghost.clear(); p.lockT = 0.7; p.gateLock = ex; p.tpCd = 0.3;
-          ev(g, 'tele', p.seat, cell * 1000 + ex);
+          ev(g, 'tele', p.seat, cell * 10000 + ex);
         }
       }
     }
@@ -815,13 +964,14 @@ const SIM = (() => {
   }
 
   // BFS. mode 'flee': may cross danger cells if arrival safely before blast; 'safe': only D==Inf cells
-  function bfs(g, p, D, mode, extraBlast) {
+  function bfs(g, p, D, mode, extraBlast, cap) {
     const sx = Math.round(p.x), sy = Math.round(p.y);
     const speed = BASE_SPEED + effSpd(p) * SPEED_STEP;
     const dist = new Int16Array(W * H).fill(-1), par = new Int16Array(W * H).fill(-1);
     const q = [idx(sx, sy)]; dist[q[0]] = 0;
     for (let h = 0; h < q.length; h++) {
       const c = q[h], cx = c % W, cy = (c / W) | 0;
+      if (cap && dist[c] >= cap) continue; // big map: only look around nearby
       for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
         const nx = cx + dx, ny = cy + dy, n = idx(nx, ny);
         if (dist[n] >= 0 || !passable(g, p, nx, ny) || g.flames[n] > 0) continue;
@@ -853,20 +1003,30 @@ const SIM = (() => {
     const out = { dx: 0, dy: 0, bomb: false, needle: false };
     if (!p || p.st === 2) return out;
     if (p.st === 1) { if (p.needles > 0 && p.trapT < TRAP_TIME - 0.6) out.needle = true; return out; }
-    const D = dangerMap(g);
+    // one danger map per tick is shared by every bot (16 bots on a 41x41 map add up)
+    if (g._dmN !== g.stepN || !g._dm) { g._dm = dangerMap(g); g._dmN = g.stepN; }
+    const D = g._dm, cap = g.royale ? 13 : 0;
     const sx = Math.round(p.x), sy = Math.round(p.y), si = idx(sx, sy);
+    // battle royale: where the safe circle is heading, and how urgent it is to get there
+    const Z = g.zone; let zx = 0, zy = 0, zr = 0, zw = 0;
+    if (Z) {
+      if (Z.st === 2) { zx = Z.x; zy = Z.y; zr = Z.r; } else { zx = Z.tx; zy = Z.ty; zr = Z.tr; }
+      const outNow = Math.hypot(p.x - Z.x, p.y - Z.y) - Z.r, outNext = Math.hypot(p.x - zx, p.y - zy) - zr;
+      zw = outNow > -1.5 ? 4 : outNext > 0 ? (Z.st === 1 || Z.t < 15 ? 2.2 : 0.9) : 0.5;
+    }
+    const zpen = (cx, cy) => Z ? Math.max(0, Math.hypot(cx - zx, cy - zy) - zr * 0.7) * zw : 0;
     const go = (r, target) => {
       if (target === r.start) return Object.assign(out, dirTo(p, target));
       return Object.assign(out, dirTo(p, firstStep(r, target)));
     };
     if (D[si] !== Infinity) {
-      const r = bfs(g, p, D, 'flee');
+      const r = bfs(g, p, D, 'flee', null, cap);
       let best = -1;
       for (const c of r.order) if (D[c] === Infinity && g.map[c] !== 'o') { best = c; break; }
       if (best >= 0) return go(r, best);
       return out;
     }
-    const r = bfs(g, p, D, 'safe');
+    const r = bfs(g, p, D, 'safe', null, cap);
     const enemies = g.players.filter(q => q && q !== p && q.st !== 2 && q.team !== p.team);
     // pop trapped enemies
     let tgt = -1, bd = 1e9;
@@ -896,7 +1056,7 @@ const SIM = (() => {
         g.bombs.push(hb); g.bombAt[si] = hb;
         const D2 = dangerMap(g);
         const gp = { ...p, ghost: new Set([...p.ghost, -1]) };
-        const fr = bfs(g, gp, D2, 'flee');
+        const fr = bfs(g, gp, D2, 'flee', null, cap);
         g.bombs.pop(); g.bombAt[si] = null;
         let ok = false;
         for (const c of fr.order) if (D2[c] === Infinity && g.map[c] !== 'o' && fr.dist[c] / fr.speed < Math.min(BOMB_TIME, D2[si]) - 0.6) { ok = true; break; }
@@ -907,7 +1067,7 @@ const SIM = (() => {
 
     // items
     tgt = -1; bd = 1e9;
-    for (const c of r.order) if (g.items[c] && r.dist[c] < bd && r.dist[c] <= 9) { bd = r.dist[c]; tgt = c; }
+    for (const c of r.order) if (g.items[c] && r.dist[c] < bd && r.dist[c] <= 9 && zpen(c % W, (c / W) | 0) < 2) { bd = r.dist[c]; tgt = c; }
     if (tgt >= 0) return go(r, tgt);
     // spot next to crate or enemy
     let bestScore = -1e9;
@@ -916,7 +1076,7 @@ const SIM = (() => {
       let score = -r.dist[c] * 0.6;
       let crates = 0;
       for (const [x, y] of blastCells(g, cx, cy, p.fire)) if (g.map[idx(x, y)] === 'x') crates++;
-      score += crates * 2;
+      score += crates * 2 - zpen(cx, cy);
       for (const e of enemies) {
         const d = Math.abs(e.x - cx) + Math.abs(e.y - cy);
         if (e.st === 0) score += Math.max(0, 4 - d) * (g.sd ? 3 : 1.5);
@@ -927,6 +1087,11 @@ const SIM = (() => {
     if (tgt === r.start && bestScore > 0) {
       // already at a good spot; nothing safe to bomb -> idle
       return Object.assign(out, dirTo(p, r.start));
+    }
+    if (Z) { // nothing better to do: head for the safe circle
+      let best = -1, bdd = 1e9;
+      for (const c of r.order) { const d = Math.hypot(c % W - zx, ((c / W) | 0) - zy); if (d < bdd) { bdd = d; best = c; } }
+      if (best >= 0 && best !== r.start) return go(r, best);
     }
     // wander toward nearest enemy via any path
     const e = enemies[0];
@@ -948,7 +1113,9 @@ const SIM = (() => {
     }
     return {
       W, H, ph: g.phase, t: Math.round(g.t * 10) / 10, tl: Math.max(0, Math.ceil(g.timeLeft)), md: g.mode, m,
-      p: g.players.map(p => p ? [Math.round(p.x * 100), Math.round(p.y * 100), p.st, p.dir, effBombs(p), effFire(p), effSpd(p), p.needles, p.kills, Math.max(0, Math.round(p.trapT * 10)), p.moving, p.team, p.inv > 0 ? 1 : 0, p.kick, p.thr, Math.ceil(p.pw * 10), Math.ceil((p.stun || 0) * 10), Math.ceil((p.wet || 0) * 10)] : 0),
+      p: g.players.map(p => p ? [Math.round(p.x * 100), Math.round(p.y * 100), p.st, p.dir, effBombs(p), effFire(p), effSpd(p), p.needles, p.kills, Math.max(0, Math.round(p.trapT * 10)), p.moving, p.team, p.inv > 0 ? 1 : 0, p.kick, p.thr, Math.ceil(p.pw * 10), Math.ceil((p.stun || 0) * 10), Math.ceil((p.wet || 0) * 10), Math.round((p.gas || 0) * 100)] : 0),
+      zn: g.zone ? [g.zone.x, g.zone.y, g.zone.r, g.zone.tx, g.zone.ty, g.zone.tr].map(v => Math.round(v * 100)).concat([g.zone.ph, g.zone.st, Math.ceil(g.zone.t), ZONE.length]) : 0,
+      bio: g.bio ? g.bio.map(b => [b.k, b.x0, b.y0, b.x1, b.y1]) : 0,
       rf: (g.rifts || []).map(r => [r.a, r.b]),
       gi: g.giant ? [g.giant.x0, g.giant.y0, g.giant.w, g.giant.h, g.giant.st, Math.round(g.giant.t * 10), g.giant.warn] : 0,
       gy: (g.geysers || []).map(q => [q.s, q.t, Math.round(q.k / GEYSER_FLY * 100)]),
@@ -967,13 +1134,14 @@ const SIM = (() => {
   // client-side prediction: move a lightweight copy of the player against a map snapshot
   function predictMove(world, p, dx, dy, dt) { movePlayer(world, p, dx, dy, dt); }
   function useDims(w, h) { if (w && h && (w !== W || h !== H)) { W = w; H = h; } }
-  return { setDims, predictMove, useDims, get W() { return W; }, get H() { return H; }, SIZES, MAPS, COUNT_TIME, KILL_PTS, WIN_PTS, BOMB_TIME, TRAP_TIME, get ROUND_TIME() { return ROUND_TIME; }, createGame, step, botThink, encode, preview, blastCells };
+  return { RANDOM_MAPS, maxSeats, ZONE, setDims, predictMove, useDims, get W() { return W; }, get H() { return H; }, SIZES, MAPS, COUNT_TIME, KILL_PTS, WIN_PTS, BOMB_TIME, TRAP_TIME, get ROUND_TIME() { return ROUND_TIME; }, createGame, step, botThink, encode, preview, blastCells };
 })();
 
 
+
 // ===== Boom room server: runs the match for everyone (Cloudflare Durable Object) =====
-const BOT_NAMES = ['Bot Bánh Bao', 'Bot Trà Sữa', 'Bot Kẹo Dẻo', 'Bot Bắp Rang', 'Bot Bánh Mì', 'Bot Kem Que', 'Bot Xôi Gà', 'Bot Chè Bưởi'];
-const MAXP = 8, Z = () => new Array(MAXP).fill(0);
+const BOT_NAMES = ['Bot Bánh Bao', 'Bot Trà Sữa', 'Bot Kẹo Dẻo', 'Bot Bắp Rang', 'Bot Bánh Mì', 'Bot Kem Que', 'Bot Xôi Gà', 'Bot Chè Bưởi', 'Bot Bún Chả', 'Bot Phở Bò', 'Bot Nem Rán', 'Bot Bánh Xèo', 'Bot Chả Giò', 'Bot Gỏi Cuốn', 'Bot Bánh Flan', 'Bot Sữa Chua'];
+const MAXP = 16, Z = () => new Array(MAXP).fill(0);
 const TEAM_NAME = ['Đội Đỏ-Vàng', 'Đội Xanh-Lá'];
 const TRAIT_KEYS = ['b', 's', 'f', 'n'];
 const PICK_TIME = 10, TICK_MS = 1000 / 30;
@@ -990,6 +1158,8 @@ const AUTO = {
   rift: () => [`Không gian nứt toác! Một cặp vết nứt mới vừa mở, ai sẽ tận dụng được nó?`, `Vết nứt không gian xuất hiện! Coi chừng bom bay xuyên qua đấy!`],
   sting: (a, b) => [`Ối! ${b} bị ong đốt, đứng hình 2 giây!`, `Con ong trong bụi cỏ vừa chích ${b}! Cẩn thận kẻo dính bom!`],
   sudden: () => [`Đột tử! Tường đang sập, các bạn mau ra giữa sân!`],
+  gas: (a, b) => [`${b} lạc ngoài bo, hít khí độc và bị nhốt vào bong bóng!`, `Khí độc không tha ai! ${b} chậm chân mất rồi!`],
+  zone: () => [`Vòng bo bắt đầu thu hẹp! Ai còn ở ngoài thì chạy mau!`, `Bo đang khép lại, vào trong vòng trắng ngay các bạn ơi!`],
   start: () => [`Trận đấu bắt đầu! Chúc các bạn may mắn!`, `Vào trận! Ai sẽ là người trụ lại cuối cùng?`],
 };
 
@@ -1013,8 +1183,13 @@ class RoomHost {
     return this.botTraits[i] || 'b';
   }
   playersCfg() { return this.seats.map((s, i) => s.type === 'empty' ? null : { name: s.type === 'bot' ? s.name || BOT_NAMES[i] : s.name, bot: s.type === 'bot', trait: this.seatTrait(i) }); }
-  pickMap() { if (this.mapSel !== 'random') return this.mapSel; const o = SIM.MAPS.filter(m => m !== this.curMap); return o[(Math.random() * o.length) | 0]; }
-  create() { const g = SIM.createGame({ seed: this.seed || 1, map: this.curMap, size: this.size, npc: this.npcN > 0, npcN: this.npcN + (this.curMap === 'storm' ? 1 : 0), mode: this.mode, players: this.playersCfg(), wins: this.wins, score: this.score, evId: this.evId }); g.__size = this.size; return g; }
+  pickMap() { if (this.mapSel !== 'random') return this.mapSel; const o = (SIM.RANDOM_MAPS || SIM.MAPS).filter(m => m !== this.curMap); return o[(Math.random() * o.length) | 0]; }
+  setCount(n) {
+    while (this.seats.length < n) { const i = this.seats.length; this.seats.push({ type: 'bot', peer: null, name: BOT_NAMES[i] }); }
+    while (this.seats.length > n) { const s = this.seats.pop(); if (s.type === 'human' && s.peer) this.kicked.add(s.peer); }
+  }
+  fitSeats() { const cap = SIM.maxSeats(this.curMap), n = this.seats.length; if ((cap > 8 && n < cap) || n > cap) this.setCount(cap); } // the battle royale takes 16 seats
+  create() { const g = SIM.createGame({ seed: this.seed || 1, map: this.curMap, size: this.size, npc: this.npcN > 0, npcN: this.npcN + (this.curMap === 'storm' ? 1 : 0), mode: this.mode, players: this.playersCfg(), wins: this.wins, score: this.score, evId: this.evId }); g.__size = g.size || this.size; return g; }
   newGame(phase) {
     this.seed = (Math.random() * 1e9) | 0; this.botTraits = Z().map(() => TRAIT_KEYS[(Math.random() * 4) | 0]);
     this.curMap = this.pickMap(); this.rk++;
@@ -1075,12 +1250,11 @@ class RoomHost {
     switch (c.k) {
       case 'mode': if (['ffa', 'team'].includes(v)) { this.mode = v; if (idle) this.rebuildLobby(); } break;
       case 'size': if (SIM.SIZES[v]) { this.size = v; if (idle) this.rebuildLobby(); } break;
-      case 'map': if (v === 'random' || SIM.MAPS.includes(v)) { this.mapSel = v; if (idle) { this.curMap = this.pickMap(); this.rebuildLobby(); } } break;
+      case 'map': if (v === 'random' || SIM.MAPS.includes(v)) { this.mapSel = v; if (idle) { this.curMap = this.pickMap(); this.fitSeats(); this.rebuildLobby(); } } break;
       case 'npcN': { const n = Math.round(+v); if (n >= 0 && n <= 10) { this.npcN = n; if (idle) this.rebuildLobby(); } break; }
       case 'count': {
-        const n = Math.round(+v); if (!(n >= 4 && n <= MAXP) || !(idle || g.phase === 'pick')) break;
-        while (this.seats.length < n) { const i = this.seats.length; this.seats.push({ type: 'bot', peer: null, name: BOT_NAMES[i] }); }
-        while (this.seats.length > n) { const s = this.seats.pop(); if (s.type === 'human' && s.peer) this.kicked.add(s.peer); }
+        const n = Math.round(+v); if (!(n >= 2 && n <= SIM.maxSeats(this.curMap)) || !(idle || g.phase === 'pick')) break;
+        this.setCount(n);
         if (g.phase === 'pick') this.rebuildPick(g.t, 'pick'); else this.rebuildLobby();
         break;
       }
@@ -1128,7 +1302,7 @@ class RoomHost {
     g = this.g;
     this.evId = g.evId; g.wins.forEach((v, i) => { this.wins[i] = v; }); g.score.forEach((v, i) => { this.score[i] = v; });
     if (g.phase === 'end' && g.t <= 0) {
-      { this.seed = (Math.random() * 1e9) | 0; this.curMap = this.pickMap(); this.rebuildLobby(); }
+      { this.seed = (Math.random() * 1e9) | 0; this.curMap = this.pickMap(); if (this.seats.length > SIM.maxSeats(this.curMap)) this.fitSeats(); this.rebuildLobby(); }
     }
   }
   dims() { const d = SIM.SIZES[this.g.__size] || SIM.SIZES.normal; if (SIM.W !== d[0] || SIM.H !== d[1]) SIM.setDims(this.g.__size); } // another room in this process may have changed the size
@@ -1143,7 +1317,7 @@ class RoomHost {
     if (this.cmQueue.length && Date.now() - this.cmLast > 2600) this.comment(this.cmQueue.shift());
     return snap;
   }
-  seatName(S, s) { if (s === -2) return 'Ông Mây Giông'; if (s === -4) return 'Mây Khổng Lồ'; const st = S?.s?.[s]; return st ? (st[1] || 'Ghế ' + (s + 1)) : 'Ghế ' + (s + 1); }
+  seatName(S, s) { if (s === -6) return 'Khí độc'; if (s === -2) return 'Ông Mây Giông'; if (s === -4) return 'Mây Khổng Lồ'; const st = S?.s?.[s]; return st ? (st[1] || 'Ghế ' + (s + 1)) : 'Ghế ' + (s + 1); }
   autoComment(e, S) {
     const f = AUTO[e.k]; let line = null;
     if (e.k === 'item' && e.b === 'p') line = `${this.seatName(S, e.a)} nhặt được Naruko! Bom, tốc độ, tia nổ đều tối đa trong 10 giây!`;

@@ -781,17 +781,46 @@ const SIM = (() => {
   function planRoyale(rand, N) {
     const mx = (W - 1) / 2, my = (H - 1) / 2, inside = (x, y) => x >= 1 && y >= 1 && x <= W - 2 && y <= H - 2;
     const pillar = (x, y) => x % 2 === 0 && y % 2 === 0;
-    const quads = [[1, 1, mx - 1, my - 1], [mx + 1, 1, W - 2, my - 1], [1, my + 1, mx - 1, H - 2], [mx + 1, my + 1, W - 2, H - 2]];
-    const kinds = ['meadow', 'storm', 'river', 'cyber'];
-    for (let k = kinds.length - 1; k > 0; k--) { const j = (rand() * (k + 1)) | 0; [kinds[k], kinds[j]] = [kinds[j], kinds[k]]; }
-    const bio = quads.map(([x0, y0, x1, y1], k) => ({ k: kinds[k], x0, y0, x1, y1, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 }));
+    // biomes are blobs that bleed into each other: a few seed points per kind, every cell joins the nearest
+    // seed after the map is warped by smooth noise, so borders wiggle and patches of one kind sit inside another
+    const KN = ['meadow', 'storm', 'river', 'cyber'];
+    let seeds = [], mains = [];
+    for (let tries = 0; tries < 400; tries++) {
+      mains = []; const order = KN.slice(); for (let k = 3; k > 0; k--) { const j = (rand() * (k + 1)) | 0; [order[k], order[j]] = [order[j], order[k]]; }
+      for (const k of order) {
+        let ok = null;
+        for (let t = 0; t < 60 && !ok; t++) {
+          const e = k === 'river' ? 12 : 6, x = e + Math.round(rand() * (W - 1 - 2 * e)), y = e + Math.round(rand() * (H - 1 - 2 * e)); // the river needs room to wind in from the edge
+          if (mains.every(m => Math.hypot(m.x - x, m.y - y) >= 14)) ok = { k, x, y };
+        }
+        if (!ok) break; mains.push(ok);
+      }
+      if (mains.length < 4) continue;
+      // the river runs in from the nearest edge to its seed: nothing else may sit on that path
+      const r = mains.find(m => m.k === 'river'), d = [r.x - 1, W - 2 - r.x, r.y - 1, H - 2 - r.y], side = d.indexOf(Math.min(...d));
+      const onPath = m => side < 2 ? Math.abs(m.y - r.y) < 7 && (side === 0 ? m.x < r.x + 3 : m.x > r.x - 3) : Math.abs(m.x - r.x) < 7 && (side === 2 ? m.y < r.y + 3 : m.y > r.y - 3);
+      if (mains.some(m => m !== r && onPath(m))) continue;
+      r.side = side; break;
+    }
+    seeds = mains.map(m => [KN.indexOf(m.k), m.x, m.y]);
+    for (let t = 0; t < 200 && seeds.length < 12; t++) { // extra patches of every kind scattered around
+      const x = 2 + Math.round(rand() * (W - 5)), y = 2 + Math.round(rand() * (H - 5));
+      if (seeds.every(q => Math.hypot(q[1] - x, q[2] - y) >= 7)) seeds.push([seeds.length % 4, x, y]);
+    }
+    const bioSpec = { s: seeds, n: (rand() * 1e6) | 0 };
+    const bio = mains.map(m => ({ k: m.k, x0: Math.max(1, m.x - 8), y0: Math.max(1, m.y - 8), x1: Math.min(W - 2, m.x + 8), y1: Math.min(H - 2, m.y + 8), cx: m.x, cy: m.y }));
     const B = k => bio.find(b => b.k === k);
+    { // shape the river box so the river code below runs from the edge to the seed
+      const rm = mains.find(m => m.k === 'river'), rb = B('river'), sd = rm.side || 0;
+      if (sd === 0) { rb.x0 = 1; rb.x1 = rm.x + 3; } else if (sd === 1) { rb.x0 = rm.x - 3; rb.x1 = W - 2; } else if (sd === 2) { rb.y0 = 1; rb.y1 = rm.y + 3; } else { rb.y0 = rm.y - 3; rb.y1 = H - 2; }
+      rb.horiz = sd < 2;
+    }
     const water = new Set(), bridge = new Set(), heads = new Set(), open = new Set(), giant = new Set(), keep = new Set();
     // --- the river: comes in from the map edge and winds through its quarter, with 3 bridges
     const rv = B('river');
     for (let tries = 0; tries < 60; tries++) {
       water.clear(); bridge.clear(); heads.clear();
-      const horiz = rand() < 0.5;
+      const horiz = rv.horiz;
       const fromLow = horiz ? rv.x0 === 1 : rv.y0 === 1;
       const a0 = horiz ? (fromLow ? 1 : W - 2) : (fromLow ? 1 : H - 2), a1 = horiz ? (fromLow ? rv.x1 - 3 : rv.x0 + 3) : (fromLow ? rv.y1 - 3 : rv.y0 + 3);
       const step = fromLow ? 1 : -1, mid = Math.round(horiz ? rv.cy : rv.cx), cells = [];
@@ -819,7 +848,8 @@ const SIM = (() => {
       for (const q of picks) { bridge.add(q.i); for (const h of q.heads) heads.add(h); }
       break;
     }
-    // --- the storm: the giant cloud sleeps in the middle of its quarter
+    if (water.size) { let x0 = W, y0 = H, x1 = 0, y1 = 0; for (const i of water) { const x = i % W, y = (i / W) | 0; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); } Object.assign(rv, { x0: Math.max(1, x0 - 2), y0: Math.max(1, y0 - 2), x1: Math.min(W - 2, x1 + 2), y1: Math.min(H - 2, y1 + 2) }); }
+    // --- the storm: the giant cloud sleeps in the middle of its patch
     const st = B('storm'), gx0 = Math.round(st.cx) - 1, gy0 = Math.round(st.cy) - 1;
     for (let y = gy0; y < gy0 + 2; y++) for (let x = gx0; x < gx0 + 3; x++) giant.add(y * W + x);
     for (let y = gy0 - 1; y <= gy0 + 2; y++) for (let x = gx0 - 1; x <= gx0 + 3; x++) if (!giant.has(y * W + x)) open.add(y * W + x);
@@ -852,15 +882,27 @@ const SIM = (() => {
     for (let y = my - 2; y <= my + 2; y++) for (let x = mx - 2; x <= mx + 2; x++) road(x, y);
     for (let k = 0; k < 7; k++) { const x = 3 + 2 * ((rand() * (W - 6) / 2) | 0), y = 3 + 2 * ((rand() * (H - 6) / 2) | 0); for (let yy = y - 1; yy <= y + 1; yy++) for (let xx = x - 1; xx <= x + 1; xx++) road(xx, yy); }
     for (const h of heads) open.add(h);
-    return { bio, water, bridge, heads, open, giant, gx0, gy0, portals, spawns };
+    return { bio, bioSpec, water, bridge, heads, open, giant, gx0, gy0, portals, spawns };
+  }
+  // which biome every cell belongs to (0 meadow, 1 storm, 2 river, 3 cyber); the clients run this too
+  function bioGrid(spec, w, h) {
+    const hash = (x, y, k) => { let n = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(spec.n + k, 982451653); n = Math.imul(n ^ (n >>> 13), 1274126177); return ((n ^ (n >>> 16)) >>> 0) / 4294967296; };
+    const noise = (x, y, k) => { const x0 = Math.floor(x), y0 = Math.floor(y), fx = x - x0, fy = y - y0, sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy), a = hash(x0, y0, k), b = hash(x0 + 1, y0, k), c = hash(x0, y0 + 1, k), d = hash(x0 + 1, y0 + 1, k); return a + (b - a) * sx + (c - a) * sy + (a - b - c + d) * sx * sy; };
+    const out = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const wx = x + (noise(x / 5, y / 5, 1) - 0.5) * 9 + (noise(x / 2.5, y / 2.5, 3) - 0.5) * 3, wy = y + (noise(x / 5, y / 5, 2) - 0.5) * 9 + (noise(x / 2.5, y / 2.5, 4) - 0.5) * 3;
+      let best = 0, bd = 1e9; for (const [k, sx, sy] of spec.s) { const d = (wx - sx) ** 2 + (wy - sy) ** 2; if (d < bd) { bd = d; best = k; } }
+      out[y * w + x] = best;
+    }
+    return out;
   }
   function zoneTarget(g) {
     const z = g.zone; if (z.ph >= ZONE.length) return;
-    const nr = ZONE[z.ph][2], maxOff = z.ph === 0 ? 4 : Math.max(0, (z.r - nr) * 0.85);
+    const nr = ZONE[z.ph][2], maxOff = z.ph === 0 ? 9 : Math.max(0, (z.r - nr) * 0.95); // off-centre, but the farthest start can still make it
     for (let k = 0; k < 30; k++) {
-      const a = Math.random() * 6.283, d = Math.sqrt(Math.random()) * maxOff;
+      const a = Math.random() * 6.283, d = (z.ph === 0 ? 0.45 + 0.55 * Math.random() : Math.sqrt(Math.random())) * maxOff;
       let tx = z.x + Math.cos(a) * d, ty = z.y + Math.sin(a) * d;
-      const lo = Math.min(W / 2, nr + 2), hiX = Math.max(W / 2, W - 3 - nr), hiY = Math.max(H / 2, H - 3 - nr);
+      const lo = Math.min(W / 2, nr * 0.5 + 3), hiX = W - 1 - lo, hiY = H - 1 - lo; // the circle may hang over the edge a little
       tx = Math.max(lo, Math.min(hiX, tx)); ty = Math.max(lo, Math.min(hiY, ty));
       if (Math.hypot(tx - z.x, ty - z.y) + nr <= z.r + 0.01 || k === 29) { z.tx = tx; z.ty = ty; z.tr = nr; return; }
     }
@@ -896,6 +938,7 @@ const SIM = (() => {
     if (RY) { SPAWNS = RY.spawns.slice(); while (SPAWNS.length < 16) SPAWNS.push(SPAWNS[SPAWNS.length % N]); PORTALS = RY.portals; }
     const river = mapId === 'river' ? genRiver(rand) : RY;
     const isPortal = (x, y) => (mapId === 'portal' || royale) && PORTALS.some(([px, py]) => px === x && py === y);
+    const BG = RY ? bioGrid(RY.bioSpec, W, H) : null;
     const DENS = { meadow: [0.42, 0.86], storm: [0.5, 0.6], river: [0.48, 0.72], cyber: [0.52, 0.52], plain: [0.5, 0.64] };
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
       const i = idx(x, y);
@@ -909,7 +952,7 @@ const SIM = (() => {
         else if (isPortal(x, y)) map[i] = 'o';
         else if (nearSpawn(x, y) || RY.open.has(i)) map[i] = '.';
         else {
-          const b = RY.bio.find(q => inRect(q, x, y)), [crate, grass] = DENS[b ? b.k : 'plain'], r = rand();
+          const [crate, grass] = DENS[['meadow', 'storm', 'river', 'cyber'][BG[i]] || 'plain'], r = rand();
           if (r < crate) { map[i] = 'x'; if (rand() < 0.5) hid[i] = pickItem(rand); } else if (r < grass) map[i] = 'g';
         }
       }
@@ -942,7 +985,7 @@ const SIM = (() => {
       });
     }
     const g = {
-      W, H, rand, mode: cfg.mode || 'ffa', map, hid, mapId, flyItems: [], royale, bio: RY ? RY.bio : null, portals: PORTALS.slice(),
+      W, H, rand, mode: cfg.mode || 'ffa', map, hid, mapId, flyItems: [], royale, bio: RY ? RY.bio : null, bioSpec: RY ? RY.bioSpec : null, portals: PORTALS.slice(),
       npcs: makeNpcs(cfg, mapId, rand, RY), bees: [], beeId: 0, rifts: [], nextRift: 45, geysers: [], geyT: 3 + rand() * 2,
       giant: mapId === 'storm' ? { x0: (W - 1) / 2 - 1, y0: (H - 1) / 2 - 1, w: 3, h: 2, st: 0, t: 0, cd: 0, warn: [] } : RY ? { x0: RY.gx0, y0: RY.gy0, w: 3, h: 2, st: 0, t: 0, cd: 0, warn: [] } : null,
       zone: RY ? { x: (W - 1) / 2, y: (H - 1) / 2, r: Math.hypot(W, H) / 2 + 1, ph: 0, st: 0, t: ZONE[0][0], tx: (W - 1) / 2, ty: (H - 1) / 2, tr: ZONE[0][2] } : null,
@@ -1768,7 +1811,7 @@ const SIM = (() => {
       W, H, ph: g.phase, t: Math.round(g.t * 10) / 10, tl: Math.max(0, Math.ceil(g.timeLeft)), md: g.mode, m,
       p: g.players.map(p => p ? [Math.round(p.x * 100), Math.round(p.y * 100), p.st, p.dir, effBombs(p), effFire(p), effSpd(p), p.needles, p.kills, Math.max(0, Math.round(p.trapT * 10)), p.moving, p.team, p.inv > 0 ? 1 : 0, p.kick, p.thr, Math.ceil(p.pw * 10), Math.ceil((p.stun || 0) * 10), Math.ceil((p.wet || 0) * 10), Math.round((p.gas || 0) * 100)] : 0),
       zn: g.zone ? [g.zone.x, g.zone.y, g.zone.r, g.zone.tx, g.zone.ty, g.zone.tr].map(v => Math.round(v * 100)).concat([g.zone.ph, g.zone.st, Math.ceil(g.zone.t), ZONE.length]) : 0,
-      bio: g.bio ? g.bio.map(b => [b.k, b.x0, b.y0, b.x1, b.y1]) : 0,
+      bio: g.bioSpec || 0,
       rf: (g.rifts || []).map(r => [r.a, r.b]),
       gi: g.giant ? [g.giant.x0, g.giant.y0, g.giant.w, g.giant.h, g.giant.st, Math.round(g.giant.t * 10), g.giant.warn] : 0,
       gy: (g.geysers || []).map(q => [q.s, q.t, Math.round(q.k / GEYSER_FLY * 100)]),
@@ -1787,7 +1830,7 @@ const SIM = (() => {
   // client-side prediction: move a lightweight copy of the player against a map snapshot
   function predictMove(world, p, dx, dy, dt) { movePlayer(world, p, dx, dy, dt); }
   function useDims(w, h) { if (w && h && (w !== W || h !== H)) { W = w; H = h; } }
-  return { RANDOM_MAPS, maxSeats, ZONE, setDims, predictMove, useDims, get W() { return W; }, get H() { return H; }, SIZES, MAPS, COUNT_TIME, KILL_PTS, WIN_PTS, BOMB_TIME, TRAP_TIME, get ROUND_TIME() { return ROUND_TIME; }, createGame, step, botThink, encode, preview, blastCells };
+  return { RANDOM_MAPS, maxSeats, ZONE, bioGrid, setDims, predictMove, useDims, get W() { return W; }, get H() { return H; }, SIZES, MAPS, COUNT_TIME, KILL_PTS, WIN_PTS, BOMB_TIME, TRAP_TIME, get ROUND_TIME() { return ROUND_TIME; }, createGame, step, botThink, encode, preview, blastCells };
 })();
 if (typeof module !== 'undefined') module.exports = SIM;
 
@@ -2620,7 +2663,7 @@ function onNewState(S, prev) {
   const bk = S.bio ? S.rk + ':' + JSON.stringify(S.bio) : '';
   if (bk !== R.thKey) {
     R.thKey = bk; R.cellTh = null;
-    if (S.bio) { R.cellTh = new Uint8Array(W * H); for (const b of S.bio) { const t = { storm: 1, cyber: 2 }[b[0]] || 0; for (let y = b[2]; y <= b[4]; y++) for (let x = b[1]; x <= b[3]; x++) R.cellTh[y * W + x] = t; } }
+    if (S.bio && S.bio.s && SIM.bioGrid) { const gr = SIM.bioGrid(S.bio, W, H), TH = [0, 1, 0, 2]; R.cellTh = new Uint8Array(W * H); for (let i = 0; i < W * H; i++) R.cellTh[i] = TH[gr[i]] || 0; }
   }
   R.oList = []; for (let i = 0; i < W * H; i++) if (R.base[i] === 'o') R.oList.push(i);
   const th = (MAP_INFO[S.mp] || MAP_INFO.classic).theme;
@@ -3017,7 +3060,12 @@ function drawGroundRoy(S) {
     ctx.restore();
   };
   layer(ft.grass, 0, 0, W - 1, H - 1);
-  for (const b of S.bio || []) { const th = BIO_THEME[b[0]]; if (th && th !== 'grass') layer(ft[th], b[1], b[2], b[3], b[4]); }
+  if (R.cellTh) for (const [t, th] of [[1, 'storm'], [2, 'portal']]) { // biomes are blobs: clip to the cells of this look, row by row
+    ctx.save(); ctx.beginPath(); let any = false;
+    for (let y = VY0; y <= VY1; y++) { let x = VX0; while (x <= VX1) { if (R.cellTh[y * W + x] !== t) { x++; continue; } const x0 = x; while (x <= VX1 && R.cellTh[y * W + x] === t) x++; ctx.rect(Math.floor(SX(x0 - 0.5)), Math.floor(SY(y - 0.5)), Math.ceil((x - x0) * T) + 1, Math.ceil(TY) + 1); any = true; } }
+    if (any) { ctx.clip(); layer(ft[th], 0, 0, W - 1, H - 1); }
+    ctx.restore();
+  }
   if (GFX.high) { // soft contact shadows under the blocks on screen
     const st = shadowStamp(), sw = T * 1.5, sh = TY * 1.3;
     for (let y = VY0; y <= VY1; y++) for (let x = VX0; x <= VX1; x++) { const ch = S.m[y * W + x]; if (ch !== '#' && ch !== 'x' && ch !== 'C') continue; ctx.globalAlpha = ch === 'x' ? 0.8 : 1; ctx.drawImage(st, SX(x) + T * 0.22 - sw / 2, SY(y) + TY * 0.42 - sh / 2, sw, sh); }
